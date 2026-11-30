@@ -40,6 +40,7 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -72,7 +73,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Aero Chrono"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 POLL_INTERVAL_MS = 3000        # 3 sec polling foreground window
 FLUSH_INTERVAL_SEC = 15        # 15 sec sqLite sync
 
@@ -131,6 +132,7 @@ FOCUS_SVG_PATH = ASSETS_DIR / "focus.svg"
 FOCUS_IDLE_SVG_PATH = ASSETS_DIR / "focus_idle.svg"
 THEME_LIGHT_SVG_PATH = ASSETS_DIR / "theme_light.svg"
 THEME_DARK_SVG_PATH = ASSETS_DIR / "theme_dark.svg"
+CHECK_SVG_PATH = ASSETS_DIR / "check.svg"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 ICON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -441,6 +443,8 @@ TRANSLATIONS = {
         "btn_apply_size": "Apply Size",
         "sec_startup": "System & Startup",
         "chk_autostart": "Start minimized in system tray when Windows boots",
+        "autostart_on": "✓ Enabled — Will start automatically with Windows",
+        "autostart_off": "○ Disabled — Manual launch only",
         "lbl_tray_info": "Closing the window minimizes to the system tray so tracking continues. To fully quit, right-click the tray icon and choose Exit.",
         "sec_data": "Data Management & Backup",
         "lbl_db_path": "Database location: {path}",
@@ -575,6 +579,8 @@ TRANSLATIONS = {
         "btn_apply_size": "Boyutu Uygula",
         "sec_startup": "Sistem ve Başlangıç",
         "chk_autostart": "Windows açıldığında sistem tepsisinde (simge durumunda) otomatik başlat",
+        "autostart_on": "✓ Etkin — Windows ile birlikte otomatik başlatılacak",
+        "autostart_off": "○ Kapalı — Yalnızca elle başlatılır",
         "lbl_tray_info": "Pencere kapatıldığında uygulama arka planda izlemeye devam etmek için sistem tepsisine küçülür. Tamamen kapatmak için sistem tepsisi simgesine sağ tıklayıp Çıkış yapabilirsiniz.",
         "sec_data": "Veri Yönetimi ve Yedekleme",
         "lbl_db_path": "Veritabanı konumu: {path}",
@@ -712,6 +718,9 @@ kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
+
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
 
 version_dll.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
 version_dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
@@ -1906,10 +1915,13 @@ QCheckBox::indicator:checked, QRadioButton::indicator:checked {
     border: 1px solid #286494;
     background: qlineargradient(
         x1:0, y1:0, x2:0, y2:1,
-        stop:0.00 #e3f2fd,
-        stop:0.50 #90caf9,
-        stop:1.00 #64b5f6
+        stop:0.00 #64b5f6,
+        stop:0.50 #2e86de,
+        stop:1.00 #1e6bc0
     );
+}
+QCheckBox::indicator:checked {
+    image: url(__CHECK_SVG_PATH__);
 }
 
 QTreeWidget, QListWidget {
@@ -2382,6 +2394,9 @@ QCheckBox::indicator:checked, QRadioButton::indicator:checked {
         stop:1.00 #154b80
     );
 }
+QCheckBox::indicator:checked {
+    image: url(__CHECK_SVG_PATH__);
+}
 
 QTreeWidget, QListWidget {
     background-color: #12151b;
@@ -2590,12 +2605,14 @@ AERO_QSS = (
     AERO_QSS
     .replace("__ARROW_DOWN_PATH__", ARROW_DOWN_PATH.resolve().as_posix())
     .replace("__ARROW_DOWN_HOVER_PATH__", ARROW_DOWN_HOVER_PATH.resolve().as_posix())
+    .replace("__CHECK_SVG_PATH__", CHECK_SVG_PATH.resolve().as_posix())
 )
 
 AERO_OBSIDIAN_QSS = (
     AERO_OBSIDIAN_QSS
     .replace("__ARROW_DOWN_PATH__", ARROW_DOWN_PATH.resolve().as_posix())
     .replace("__ARROW_DOWN_HOVER_PATH__", ARROW_DOWN_HOVER_PATH.resolve().as_posix())
+    .replace("__CHECK_SVG_PATH__", CHECK_SVG_PATH.resolve().as_posix())
 )
 
 
@@ -3890,6 +3907,10 @@ class AeroChronoWindow(QWidget):
         self.chk_autostart.toggled.connect(self._on_autostart_toggled)
         st_layout.addWidget(self.chk_autostart)
 
+        self.lbl_autostart_status = QLabel()
+        self._update_autostart_status_label()
+        st_layout.addWidget(self.lbl_autostart_status)
+
         self.lbl_tray_info = QLabel(self.t("lbl_tray_info"))
         self.lbl_tray_info.setWordWrap(True)
         st_layout.addWidget(self.lbl_tray_info)
@@ -4040,6 +4061,7 @@ class AeroChronoWindow(QWidget):
 
         self.lbl_start_title.setText(self.t("sec_startup"))
         self.chk_autostart.setText(self.t("chk_autostart"))
+        self._update_autostart_status_label()
         self.lbl_tray_info.setText(self.t("lbl_tray_info"))
         self.lbl_data_title.setText(self.t("sec_data"))
         self.lbl_db_path.setText(self.t("lbl_db_path", path=DB_PATH))
@@ -4806,6 +4828,7 @@ class AeroChronoWindow(QWidget):
 
         self.update()
         self.title_bar.update()
+        self._update_autostart_status_label()
         self.refresh_overview()
 
     def _on_tracking_mode_changed(self):
@@ -4815,6 +4838,19 @@ class AeroChronoWindow(QWidget):
             self.config.save()
             self.engine.poll()
             self.refresh_overview()
+
+    def _update_autostart_status_label(self):
+        if not hasattr(self, "lbl_autostart_status"):
+            return
+        enabled = self.chk_autostart.isChecked()
+        is_dark = (self.current_theme == "dark")
+        if enabled:
+            color = "#52d681" if is_dark else "#1b7a3d"
+            self.lbl_autostart_status.setText(self.t("autostart_on"))
+        else:
+            color = "#8093a8" if is_dark else "#637589"
+            self.lbl_autostart_status.setText(self.t("autostart_off"))
+        self.lbl_autostart_status.setStyleSheet(f"color: {color}; font-size: 8.5pt; font-weight: 600;")
 
     def _on_autostart_toggled(self, checked: bool):
         ok, err = set_windows_autostart(checked)
@@ -4826,6 +4862,7 @@ class AeroChronoWindow(QWidget):
             self.chk_autostart.setChecked(not checked)
             self.chk_autostart.blockSignals(False)
             QMessageBox.warning(self, self.t("autostart_err_title"), self.t("autostart_err_msg", err=err))
+        self._update_autostart_status_label()
 
     def _show_about_dialog(self):
         dlg = AboutDialog(self, lang=self.lang, theme=self.current_theme)
@@ -4976,8 +5013,23 @@ class AeroChronoWindow(QWidget):
 
 
 def main():
+    # Single-instance guard using Windows Mutex + QLocalServer IPC
+    mutex_name = "AeroChrono_SingleInstance_Mutex_rwynx"
+    ipc_name = "AeroChrono_SingleInstance_IPC_rwynx"
+    mutex_handle = kernel32.CreateMutexW(None, False, mutex_name)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        app = QApplication(sys.argv)
+        sock = QLocalSocket()
+        sock.connectToServer(ipc_name)
+        if sock.waitForConnected(1000):
+            sock.write(b"SHOW")
+            sock.flush()
+            sock.waitForBytesWritten(1000)
+            sock.disconnectFromServer()
+        sys.exit(0)
+
     try:
-        shell32.SetCurrentProcessExplicitAppUserModelID("rwynx.aerochrono.timetracker.v110")
+        shell32.SetCurrentProcessExplicitAppUserModelID("rwynx.aerochrono.timetracker.v111")
     except Exception:
         pass
 
@@ -4996,11 +5048,31 @@ def main():
 
     window = AeroChronoWindow(db, config, engine, icons)
 
+    # Listen for secondary launch attempts and bring existing window to front
+    QLocalServer.removeServer(ipc_name)
+    ipc_server = QLocalServer(window)
+
+    def _on_ipc_connection():
+        conn = ipc_server.nextPendingConnection()
+        if not conn:
+            return
+        if conn.waitForReadyRead(500):
+            data = bytes(conn.readAll())
+            if b"SHOW" in data:
+                window.restore_from_tray()
+        conn.close()
+
+    ipc_server.newConnection.connect(_on_ipc_connection)
+    ipc_server.listen(ipc_name)
+
     start_minimized = "--minimized" in sys.argv
     if not start_minimized:
         window.show()
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    if mutex_handle:
+        kernel32.CloseHandle(mutex_handle)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
